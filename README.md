@@ -35,6 +35,8 @@ The app keeps its settings in `icarus_manager_settings.json` next to the exe.
 - **Latest build:** api.steamcmd.net, a public mirror of Steam's app data, when the Update page opens. Only the app id is
   sent. If it does not answer, SteamCMD is asked instead.
 - **Check listing:** ipify.org for your public address, then Steam for the servers listed there. Only after you confirm.
+- **Steam names:** the public Steam profile of each SteamID on the Prospectors page, because Icarus records only
+  character names. Turn off **Look up Steam names** under **Settings** to stop this.
 - **Updates:** SteamCMD, from Valve.
 
 ## Starting a new prospect

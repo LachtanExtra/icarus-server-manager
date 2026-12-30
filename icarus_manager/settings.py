@@ -82,6 +82,7 @@ class Settings:
     # Monitoring
     query_host: str = "127.0.0.1"
     poll_seconds: int = 5
+    steam_names: bool = True
     log_lines: int = 2000
     lobby_pattern: str = r"LoadMap:.*DedicatedServerEntry"
     map_pattern: str = r"LoadMap:\s*(?:/[^/\s?]+)*/([^/\s?.]+)"

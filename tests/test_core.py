@@ -188,7 +188,7 @@ class Players(TempCase):
         samples.write_prospect(self.s.prospects, "World")
         worlds = prospects.list_prospects(self.s.prospects)
         people = players.roster(worlds, [samples.ME], [f"{samples.FRIEND} - griefing"], ["ranger", "Newcomer"])
-        by = {p.account: p for p in people}
+        by = {p.label: p for p in people}
         self.assertTrue(by["RANGER"].online and by["RANGER"].banned and by["pilot"].admin)
         self.assertEqual(by["Newcomer"].steam_id, "")
         self.assertFalse(by["pilot"].online)
@@ -360,6 +360,31 @@ class Mods(TempCase):
         tail._read("LogPakFile: Display: Mounting pak file ../../../Icarus/Content/Paks/mods/"
                    "Tamed Animal EXP Multiplier - 2x_P.pak.")
         self.assertEqual(tail.mods, {"tamed animal exp multiplier - 2x_p"})
+
+
+class SteamNames(TempCase):
+    def test_character_name_is_not_a_steam_name(self):
+        samples.write_prospect(self.s.prospects, "Real", members=[("JANA NOVÁK", "JANA NOVÁK", samples.ME, 0)])
+        worlds = prospects.list_prospects(self.s.prospects)
+        p = players.roster(worlds, [], [], ["jana novák"])[0]
+        self.assertEqual((p.account, p.characters, p.label, p.online), ("", ["JANA NOVÁK"], "JANA NOVÁK", True))
+        people = players.roster(worlds, [], [], ["pilot"], {samples.ME: "Pilot"})
+        self.assertEqual([(x.account, x.online) for x in people], [("Pilot", True)], "matched by Steam name too")
+
+    def test_look_up(self):
+        import io
+        page = "<profile>\n<steamID64>1</steamID64>\n<steamID><![CDATA[Žába <3 & co]]></steamID></profile>"
+        self.assertEqual(players.parse_profile(page), "Žába <3 & co")
+        self.assertEqual(players.parse_profile("<response><error><![CDATA[not found]]></error></response>"), "")
+        with mock.patch.dict(players._names, clear=True), \
+                mock.patch.object(players.urllib.request, "urlopen") as web:
+            web.side_effect = lambda url, timeout: io.BytesIO(page.encode())
+            self.assertTrue(players.look_up_names([samples.ME, samples.ME, "not an id"]))
+            self.assertEqual(players.known_names(), {samples.ME: "Žába <3 & co"})
+            self.assertFalse(players.look_up_names([samples.ME]))
+            self.assertEqual(web.call_count, 1)
+            web.side_effect = OSError
+            self.assertFalse(players.look_up_names([samples.ME, samples.FRIEND]), "offline changes nothing")
 
 
 class Listing(unittest.TestCase):

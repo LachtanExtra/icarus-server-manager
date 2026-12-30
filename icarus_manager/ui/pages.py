@@ -493,10 +493,13 @@ class ProspectorsPage(Page):
 
     def on_show(self, **_):
         self.tab(self.view)
+        self.load()
+
+    def load(self, ask=True):
         s, names = self.s, list(self.m.snapshot.names)
-        self.app.run("roster", lambda: players.roster(prospects.list_prospects(s.prospects),
-                                                      players.read_list(s.admin_file), players.read_list(s.ban_file),
-                                                      names), self.fill)
+        self.app.run("roster", lambda: players.roster(
+            prospects.list_prospects(s.prospects), players.read_list(s.admin_file), players.read_list(s.ban_file), names,
+            players.known_names() if s.steam_names else {}), lambda people: self.fill(people, ask))
 
     # ---- roster ----
     def build_roster(self, parent):
@@ -517,20 +520,25 @@ class ProspectorsPage(Page):
         t.label(panel.body, "Admins listed here are logged in as admin when they join, with no password. Changes apply "
                 "after a server restart.", "small", t.MUTED, wrap="auto").pack(fill="x", pady=(S(10), 0))
 
-    def fill(self, people):
+    def fill(self, people, ask=True):
+        """Show what the files say at once, then ask Steam and show the roster again."""
+        ids = [p.steam_id for p in people if p.steam_id]
+        ask = ask and self.s.steam_names and bool(ids)
         rows = []
         for i, p in enumerate(people):
             role = ", ".join(x for x, on in (("Online", p.online), ("Admin", p.admin), ("Banned", p.banned)) if on)
-            rows.append((p.steam_id or f"new{i}", (p.account or "Unknown", ", ".join(p.characters),
+            rows.append((p.steam_id or f"new{i}", (p.account or ("Checking..." if ask else "Unknown"), ", ".join(p.characters),
                          p.steam_id or "Not recorded yet", role, ", ".join(p.prospects),
                          "Now" if p.online else server.describe_time(p.last_seen)), p,
                          "bad" if p.banned else "good" if p.online else "live" if p.admin else ""))
         self.table.fill(rows)
         self.selected()
+        if ask:
+            self.app.run("names", lambda: players.look_up_names(ids), lambda _: self.load(ask=False))
 
     def selected(self):
         p = self.table.selected
-        self.who.configure(text=(p.account or p.steam_id) if p else "Nobody selected")
+        self.who.configure(text=p.label if p else "Nobody selected")
         known = bool(p and p.steam_id)
         self.b_admin.enable(known, "Remove admin" if p and p.admin else "Make admin")
         self.b_id.enable(known)
@@ -540,7 +548,7 @@ class ProspectorsPage(Page):
     def toggle_admin(self):
         p = self.table.selected
         self.app.attempt(players.set_admin, self.s.admin_file, p.steam_id, not p.admin)
-        self.app.note(f"{p.account or p.steam_id} {'removed from' if p.admin else 'added to'} the admin list.")
+        self.app.note(f"{p.label} {'removed from' if p.admin else 'added to'} the admin list.")
         self.on_show()
 
     def add_admin(self):
@@ -562,7 +570,7 @@ class ProspectorsPage(Page):
         if self.m.snapshot.pid:
             return self.command("UnbanPlayer")
         if self.app.attempt(players.remove_ban, self.s.ban_file, p.steam_id):
-            self.app.note(f"{p.account or p.steam_id} removed from the ban list.")
+            self.app.note(f"{p.label} removed from the ban list.")
         self.on_show()
 
     # ---- character files ----
@@ -728,8 +736,10 @@ class RconPage(Page):
         self.update_preview()
 
     def people(self):
-        known = {m.steam_id: m.account or m.character for p in prospects.list_prospects(self.s.prospects)
+        known = {m.steam_id: m.character or m.account for p in prospects.list_prospects(self.s.prospects)
                  for m in p.members if m.steam_id}
+        if self.s.steam_names:
+            known.update({i: name for i, name in players.known_names().items() if i in known})
         return [n for n in self.m.snapshot.names if n] + [f"{i}  ({n})" for i, n in known.items()]
 
     def command(self) -> str:
@@ -1213,6 +1223,8 @@ SETTINGS = [
     ("Monitoring", [
         ("query_host", "Query address", "Use the server's IP to watch it from another PC.", "text"),
         ("poll_seconds", "Check every (seconds)", "", "number"),
+        ("steam_names", "Look up Steam names", "Asks Steam for the public names of your players. Icarus only records "
+         "character names.", "bool"),
         ("log_lines", "Log lines to keep", "Applies after a restart of this app.", "number"),
         ("server_exe", "Launch program", "Relative to the server folder.", "text"),
         ("server_process", "Server process", "The process this app watches and stops.", "text"),

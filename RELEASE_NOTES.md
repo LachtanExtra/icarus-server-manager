@@ -1,6 +1,10 @@
 A Windows app that runs an Icarus dedicated server: launch, safe shutdown, updates, prospects, prospectors, admin
 commands, settings and backups.
 
+**New in 1.2.1**
+
+- Fixed: the Prospectors page showed the character name as the Steam name. It now asks Steam for the real one.
+
 **New in 1.2.0**
 
 - Daily restart, once nobody is online and the world is saved. It can install server updates on the way.

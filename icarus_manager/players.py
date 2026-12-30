@@ -11,6 +11,9 @@ import json
 import os
 import re
 import shutil
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -27,7 +30,7 @@ CURRENCIES = {"Credits": "Ren", "Exotic1": "Exotics", "Exotic_Red": "Red exotics
 @dataclass
 class Prospector:
     steam_id: str
-    account: str = ""
+    account: str = ""  # the Steam name, if it is known
     characters: list[str] = field(default_factory=list)
     prospects: list[str] = field(default_factory=list)
     last_seen: float = 0.0
@@ -35,8 +38,45 @@ class Prospector:
     admin: bool = False
     banned: bool = False
 
+    @property
+    def label(self) -> str:
+        return self.account or ", ".join(self.characters) or self.steam_id
 
-def roster(worlds: list[Prospect], admins: list[str], bans: list[str], online: list[str]) -> list[Prospector]:
+
+PROFILE = "https://steamcommunity.com/profiles/{}?xml=1"  # public, needs no key
+_names: dict[str, tuple[str, float]] = {}
+
+
+def parse_profile(text: str) -> str:
+    m = re.search(r"<steamID>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</steamID>", text, re.S)
+    return m[1].strip() if m else ""
+
+
+def known_names() -> dict[str, str]:
+    return {i: name for i, (name, _) in _names.items() if name}
+
+
+def look_up_names(steam_ids: list[str]) -> bool:
+    """Ask Steam for names not asked for lately. True if anything new was learned."""
+    now, before = time.time(), known_names()
+    wanted = [i for i in dict.fromkeys(steam_ids) if STEAM_ID.fullmatch(i) and
+              now - _names.get(i, ("", 0.0))[1] > (3600 if i in before else 300)]
+
+    def ask(steam_id):
+        try:
+            with urllib.request.urlopen(PROFILE.format(steam_id), timeout=8) as r:
+                name = parse_profile(r.read(200_000).decode("utf-8", "replace"))
+        except (OSError, ValueError):
+            name = ""
+        _names[steam_id] = (name or before.get(steam_id, ""), now)
+    if wanted:
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(ask, wanted))
+    return known_names() != before
+
+
+def roster(worlds: list[Prospect], admins: list[str], bans: list[str], online: list[str],
+           steam_names: dict[str, str] | None = None) -> list[Prospector]:
     people: dict[str, Prospector] = {}
     for w in worlds:  # newest first, so the first name found is the current one
         for m in w.members:
@@ -55,6 +95,10 @@ def roster(worlds: list[Prospect], admins: list[str], bans: list[str], online: l
         people.setdefault(sid, Prospector(sid))
     left = {n.casefold() for n in online if n}
     for p in people.values():
+        # Dedicated servers write the character name into AccountName, so a
+        # name that matches a character is not a Steam name.
+        recorded = "" if p.account.casefold() in {c.casefold() for c in p.characters} else p.account
+        p.account = (steam_names or {}).get(p.steam_id) or recorded
         p.admin, p.banned = p.steam_id in admin_ids, p.steam_id in ban_ids
         names = {n.casefold() for n in [p.account, *p.characters] if n}
         if names & left:
@@ -63,7 +107,7 @@ def roster(worlds: list[Prospect], admins: list[str], bans: list[str], online: l
     out = list(people.values())
     # Someone who just joined for the first time is not in a prospect file yet.
     out += [Prospector("", account=n, online=True) for n in online if n and n.casefold() in left]
-    return sorted(out, key=lambda p: (not p.online, -p.last_seen, p.account.casefold()))
+    return sorted(out, key=lambda p: (not p.online, -p.last_seen, p.label.casefold()))
 
 
 def read_list(path: Path) -> list[str]:
