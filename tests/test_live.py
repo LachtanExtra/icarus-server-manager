@@ -1,0 +1,163 @@
+"""Runs the real launch, watch and close code against a stand-in server exe."""
+
+import shutil
+import socket
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent)]
+
+import samples  # noqa: E402
+from icarus_manager import a2s, server, winproc  # noqa: E402
+from icarus_manager.serverini import ServerIni  # noqa: E402
+from icarus_manager.settings import Settings  # noqa: E402
+
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@unittest.skipUnless(samples.CSC.exists(), "needs the .NET Framework C# compiler")
+class Live(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.build = Path(tempfile.mkdtemp(prefix="ism-build-"))
+        cls.exe = samples.build_fake_server(cls.build)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.build, ignore_errors=True)
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="ism live ")).resolve()
+        shutil.copytree(self.build, self.root, dirs_exist_ok=True)
+        self.s = Settings(path=self.root / "s.json", server_dir=str(self.root), config_dir="",
+                          server_exe=r"Icarus\Binaries\Win64\IcarusServer-Win64-Shipping.exe",
+                          query_port=free_port(), poll_seconds=1, close_grace_seconds=1, server_name="Two Words")
+        self.world = samples.write_prospect(self.s.prospects, "World")
+        ini = ServerIni()
+        ini.set("LastProspectName", "World")
+        ini.set("ResumeProspect", "True")
+        ini.save(self.s.ini_file)
+        self.events = []
+        self.m = server.ServerManager(self.s, lambda kind, text: self.events.append((kind, text)))
+        self.m.start_watching()
+
+    def tearDown(self):
+        self.m.shutdown_watching()
+        for p in winproc.find({"IcarusServer-Win64-Shipping.exe"}, self.root):
+            winproc.stop(p.pid, True)
+        for _ in range(20):
+            shutil.rmtree(self.root, ignore_errors=True)
+            if not self.root.exists():
+                break
+            time.sleep(0.2)
+
+    def wait(self, check, seconds=15):
+        end = time.time() + seconds
+        while time.time() < end:
+            if check():
+                return
+            time.sleep(0.1)
+        self.fail(f"Timed out in state {self.m.snapshot.state}; events {self.events}")
+
+    def state(self, wanted):
+        self.wait(lambda: self.m.snapshot.state == wanted)
+
+    def tell(self, word):
+        (self.root / "control.txt").write_text(word)
+
+    def test_launch_watch_and_safe_close(self):
+        self.m.launch()
+        self.state(server.PROSPECT)
+        self.assertIn('-SteamServerName="Two Words"', (self.root / "commandline.txt").read_text())
+        self.wait(lambda: self.m.snapshot.names == ["RANGER"])
+        self.assertEqual((self.m.snapshot.info.name, self.m.snapshot.info.session), ("Two Words", "_World"))
+        self.assertEqual((self.m.snapshot.map, self.m.snapshot.prospect), ("Terrain_016", "World"))
+        self.assertGreater(self.m.snapshot.memory, 0)
+        self.assertIn(("join", "RANGER"), self.events)
+        self.assertTrue(list(self.s.backups.glob("*_launch.zip")))
+        with self.assertRaises(server.ServerError):
+            self.m.launch()
+        with self.assertRaisesRegex(server.ServerError, "Close the server first"):
+            self.m.require_stopped("Editing")
+        with self.assertRaises(server.ServerError):
+            self.m.update()
+
+        saved_before = self.world.stat().st_mtime
+        self.assertEqual(self.m.request_close(), "waiting")
+        self.state(server.CLOSING)
+        time.sleep(3)
+        self.assertTrue(self.m.is_running(), "must not stop while the prospect is open")
+        self.tell("lobby")
+        self.wait(lambda: not self.m.is_running(), 20)
+        self.state(server.OFFLINE)
+        self.assertGreater(self.world.stat().st_mtime, saved_before)
+        self.assertFalse([e for e in self.events if e[0] == "error"], self.events)
+
+    def test_cancel_and_restart(self):
+        self.m.launch()
+        self.state(server.PROSPECT)
+        first = self.m.snapshot.pid
+        self.m.request_close()
+        self.state(server.CLOSING)
+        self.m.cancel_close()
+        self.state(server.PROSPECT)
+        self.m.request_close(then_launch=True)
+        self.tell("lobby")
+        self.wait(lambda: self.m.snapshot.state == server.PROSPECT and self.m.snapshot.pid != first, 25)
+
+    def test_crash_restart_resumes_the_open_world(self):
+        self.s.auto_restart, self.s.auto_restart_limit = True, 1
+        self.s.boot_mode, self.s.boot_prospect = "load", "World"
+        self.m.launch()
+        self.state(server.PROSPECT)
+        self.assertIn("-LoadProspect=World", (self.root / "commandline.txt").read_text())
+        first = self.m.snapshot.pid
+        self.tell("crash")
+        self.wait(lambda: self.m.snapshot.state == server.PROSPECT and self.m.snapshot.pid != first)
+        self.assertNotIn("-LoadProspect=", (self.root / "commandline.txt").read_text())
+        self.tell("crash")
+        self.wait(lambda: any("Not restarting" in t for _, t in self.events))
+        self.assertFalse(self.m.is_running())
+
+    def test_stop_now_and_other_servers_are_left_alone(self):
+        self.m.launch()
+        self.state(server.PROSPECT)
+        elsewhere = Settings(path=self.root / "x.json", server_dir=str(self.root / "nothing"), config_dir="")
+        self.assertFalse(server.ServerManager(elsewhere, lambda *_: None).is_running())
+        self.m.stop_now()
+        self.assertFalse(self.m.is_running())
+        self.state(server.OFFLINE)
+        self.assertFalse([e for e in self.events if e[0] == "error"], self.events)
+
+    def test_lobby_start_and_missing_name(self):
+        self.s.boot_mode, self.s.server_name = "lobby", ""
+        with self.assertRaisesRegex(server.ServerError, "Give the server a name"):
+            self.m.launch()
+        self.assertFalse(self.m.is_running())
+        self.s.extra_args, self.s.server_name = "", "Named"
+        self.m.launch()
+        self.state(server.LOBBY)
+        self.assertEqual(ServerIni.load(self.s.ini_file).get("ResumeProspect"), "False")
+        self.wait(lambda: self.m.snapshot.info and self.m.snapshot.info.session == "Lobby")
+        self.assertFalse(self.m.snapshot.info.unnamed)
+        # A second copy of the app on another PC sees the same through queries only.
+        away = Settings(path=self.root / "x.json", server_dir=r"\\box\Icarus", query_port=self.s.query_port)
+        other = server.ServerManager(away, lambda *_: None)
+        self.assertEqual(other.poll().state, server.LOBBY)
+        self.tell("open")
+        self.wait(lambda: other.poll().state == server.PROSPECT)
+        self.assertEqual(other.snapshot.prospect, "World")
+
+    def test_query_without_server(self):
+        self.assertIsNone(a2s.query("127.0.0.1", free_port(), 0.3))
+
+
+if __name__ == "__main__":
+    unittest.main()

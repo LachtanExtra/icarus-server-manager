@@ -1,0 +1,30 @@
+# Push a tag such as v1.2.0 to build the exe and publish it as a release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: The tag must match the app's version
+        shell: bash
+        run: test "$GITHUB_REF_NAME" = "v$(python -c 'import icarus_manager; print(icarus_manager.__version__)')"
+      - name: Test and build
+        run: python build_exe.py
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/IcarusServerManager.exe --verify-tag
+          --title "Icarus Server Manager ${GITHUB_REF_NAME#v}" --notes-file RELEASE_NOTES.md
