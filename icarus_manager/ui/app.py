@@ -5,13 +5,15 @@ from __future__ import annotations
 import math
 import queue
 import random
+import sys
 import threading
 import time
 import tkinter as tk
 import traceback
 from datetime import datetime
+from pathlib import Path
 
-from .. import APP_NAME, __version__, server
+from .. import APP_NAME, __version__, notify, server
 from ..settings import Settings
 from . import theme as t
 from .theme import S
@@ -19,6 +21,8 @@ from .theme import S
 STATE_TEXT = {server.OFFLINE: ("Offline", t.FAINT), server.STARTING: ("Starting", t.CYAN),
               server.LOBBY: ("In lobby", t.CYAN), server.PROSPECT: ("Prospect open", t.GREEN),
               server.CLOSING: ("Waiting to close", t.RED), server.STOPPING: ("Stopping", t.RED)}
+
+EVENT_TEXT = {"join": "{} joined.", "leave": "{} left."}
 
 
 def duration(seconds: float) -> str:
@@ -149,6 +153,8 @@ class App(tk.Tk):
             self.pages[key] = cls(self.area, self)
         t.label(rail, f"Version {__version__}", "small", t.FAINT).pack(side="bottom", padx=S(24), pady=S(12), fill="x")
 
+        self.tray = None
+        self.update_tray()
         self.protocol("WM_DELETE_WINDOW", self.quit_app)
         self.show("overview")
         self.manager.start_watching()
@@ -158,13 +164,37 @@ class App(tk.Tk):
         t.dark_title_bar(self)
 
     def _set_icon(self) -> None:
-        import sys
-        from pathlib import Path
         base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+        self.icon_file = str(base / "assets" / "icon.ico")
         try:
-            self.iconbitmap(default=str(base / "assets" / "icon.ico"))
+            self.iconbitmap(default=self.icon_file)
         except tk.TclError:
             pass
+
+    # ---- notifications -------------------------------------------------
+    def update_tray(self) -> None:
+        """The tray icon is there only while notifications are on; Windows needs it to show them."""
+        wanted = self.s.notify_server or self.s.notify_players or self.s.notify_problems
+        if wanted and not self.tray:
+            self.tray = notify.Tray(APP_NAME, self.icon_file, lambda: self.messages.put(("raise",)))
+        elif not wanted and self.tray:
+            self.tray.close()
+            self.tray = None
+
+    def _notify(self, kind: str, text: str) -> None:
+        on, title, level = {"ready": (self.s.notify_server, "Server ready", notify.INFO),
+                            "join": (self.s.notify_players, "Prospector joined", notify.INFO),
+                            "leave": (self.s.notify_players, "Prospector left", notify.INFO),
+                            "warn": (self.s.notify_problems, "High memory use", notify.WARNING),
+                            "error": (self.s.notify_problems, "Server problem", notify.ERROR),
+                            }.get(kind, (False, "", 0))
+        if on and self.tray:
+            self.tray.show(title, text, level)
+
+    def raise_window(self) -> None:
+        self.deiconify()
+        self.lift()
+        self.focus_force()
 
     # ---- pages ---------------------------------------------------------
     def show(self, key: str, **options) -> None:
@@ -201,6 +231,9 @@ class App(tk.Tk):
                 kind, *rest = self.messages.get_nowait()
                 if kind == "event":
                     self._event(*rest)
+                    self._notify(rest[0], EVENT_TEXT.get(rest[0], "{}").format(rest[1] or "A player"))
+                elif kind == "raise":
+                    self.raise_window()
                 else:
                     self.jobs.discard(rest[0])
                     if kind == "done":
@@ -218,8 +251,7 @@ class App(tk.Tk):
         if kind == "steam":
             self.pages["update"].steam_line(text)
             return
-        if kind == "join":
-            text = f"{text} joined."
+        text = EVENT_TEXT.get(kind, "{}").format(text or "A player")
         stamp = datetime.now().strftime("%H:%M:%S")
         self.event_log.append((stamp, kind, text))
         self.pages["overview"].add_event(stamp, kind, text)
@@ -270,6 +302,7 @@ class App(tk.Tk):
 
     def save_settings(self) -> None:
         self.s.save()
+        self.update_tray()
         self.manager.refresh()
 
     def quit_app(self) -> None:
@@ -283,12 +316,22 @@ class App(tk.Tk):
                              "you run it again.", "Stop update and quit", "danger"):
                 return
             self.manager.cancel_update()
+        elif self.manager.restarting:
+            if not t.confirm(self, "Restart in progress", "If you quit now, the server may stay closed.", "Quit anyway",
+                             "danger"):
+                return
         elif self.manager.snapshot.state == server.CLOSING:
             if not t.confirm(self, "Shutdown is waiting", "If you quit now, the server keeps running and nothing will "
                              "close it.", "Quit anyway", "danger"):
                 return
         self.manager.shutdown_watching()
         self.destroy()
+
+    def destroy(self) -> None:
+        if getattr(self, "tray", None):
+            self.tray.close()
+            self.tray = None
+        super().destroy()
 
 
 def uptime(started: float) -> str:

@@ -52,6 +52,23 @@ Icarus saves a world every 10 minutes and when the prospect closes. Stopping the
   `/ReturnToLobby` in the game chat. Otherwise it closes by itself a while after the last player leaves.
 - **Stop now** ends the server at once. Anything since the last save is lost.
 
+## Daily restart
+
+Turn on **Restart every day** under **Settings**. At the set time the app waits until nobody is online and the world has
+been saved, then restarts the server and opens the last world again. By default it also installs a new server version if
+there is one. If players stay online for longer than the time you allow, that day is skipped. The app must be open.
+
+## Mods
+
+The **Mods** page installs `.pak` files, or a `.zip` that holds them, into `Icarus\Content\Paks\mods`. The server loads
+mods only when it starts, and the page shows which ones it really loaded. Players usually need the same mods in their own
+game. Files for Icarus Mod Manager (`.EXMOD`, `.EXMODZ`) must be turned into a `.pak` with that tool first.
+
+## Notifications
+
+Windows notifications tell you when the server is ready, when players join or leave, and when something goes wrong. Pick
+which ones under **Settings**. The app shows a tray icon while they are on; click it to bring the window back.
+
 ## RCON
 
 Icarus has no RCON network port. What its docs call RCON commands are typed into the in-game chat. The **RCON** page

@@ -8,7 +8,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
@@ -62,6 +62,24 @@ def launch_arguments(s: Settings) -> str:
     return " ".join(args)
 
 
+def parse_time(text: str) -> tuple[int, int] | None:
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", text)
+    return (int(m[1]), int(m[2])) if m and int(m[1]) < 24 and int(m[2]) < 60 else None
+
+
+def restart_slot(s: Settings, now: float) -> float:
+    """When the daily restart that is due now was planned for, or 0 if none is."""
+    at = parse_time(s.daily_restart_time) if s.daily_restart else None
+    if at is None:
+        return 0.0
+    today = datetime.fromtimestamp(now)
+    slot = today.replace(hour=at[0], minute=at[1], second=0, microsecond=0)
+    if slot > today:
+        slot -= timedelta(days=1)
+    slot = slot.timestamp()
+    return slot if 0 <= now - slot <= max(1, s.daily_restart_hours) * 3600 else 0.0
+
+
 def apply_boot_mode(s: Settings) -> None:
     """Make ServerSettings.ini agree with the chosen start.
 
@@ -111,6 +129,7 @@ class LogTail:
         self.in_lobby: bool | None = None
         self.map = ""
         self.lobby_since = 0.0
+        self.paks_seen, self.mods = False, set()  # what the server says it mounted
 
     def poll(self, not_before: float) -> list[str]:
         path = self.s.server_log
@@ -143,6 +162,10 @@ class LogTail:
         return lines
 
     def _read(self, line: str) -> None:
+        if "Mounting pak file" in line:
+            self.paks_seen = True
+            if m := re.search(r"/mods/([^/]+)\.pak\.?\s*$", line, re.I):
+                self.mods.add(m[1].casefold())
         if "LoadMap" not in line and not re.search(self.s.lobby_pattern, line):
             return
         if re.search(self.s.lobby_pattern, line):
@@ -154,6 +177,8 @@ class LogTail:
 class ServerManager:
     """All server control. Runs its own watcher thread; the interface only reads
     `snapshot` and gets events through `on_event(kind, text)`."""
+
+    EMPTY_SECONDS = 120  # how long nobody must be online before a daily restart
 
     def __init__(self, settings: Settings, on_event: Callable[[str, str], None]):
         self.s = settings
@@ -170,6 +195,12 @@ class ServerManager:
         self._crashes: list[float] = []
         self._last_backup = time.time()
         self._backed_up: dict[str, float] = {}
+        self._polled, self._ready_pid, self._memory_warned = False, 0, False
+        self._online: dict[str, int] | None = None  # name: polls it has been missing for
+        self._count = 0
+        self.restarting = False  # a daily restart is being carried out
+        self.restart_waiting = False  # one is due, but players are online or the world is unsaved
+        self._plan, self._plan_since, self._slot_done, self._empty_since = None, 0.0, 0.0, 0.0
         self._wake, self._quit = threading.Event(), threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -225,8 +256,11 @@ class ServerManager:
         info = a2s.query(self.s.query_host, self.s.query_port)
         snap = Snapshot(build=steam.installed_build(self.s), info=info, names=info.player_names if info else [])
         if main:
+            # Attaching to a server that has been up for a while reads its whole
+            # log at once. Those joins are old news.
+            news = self.tail.offset > 0 or time.time() - main.started < 60
             for line in self.tail.poll(main.started):
-                self._log_line(line)
+                self._log_line(line, news)
             snap.pid, snap.started, snap.memory = main.pid, main.started, main.memory
             snap.prospect = self._prospect_name()
             snap.map = self.tail.map
@@ -259,12 +293,55 @@ class ServerManager:
             self.snapshot = snap
         if snap.state == PROSPECT and main:
             self._auto_backup()
+        self._track_players(info, bool(main))
+        self._announce(snap)
+        self._check_schedule(snap)
+        self._polled = True
         return snap
 
-    def _log_line(self, line: str) -> None:
+    def _announce(self, snap: Snapshot) -> None:
+        if not snap.pid:
+            self._ready_pid, self._memory_warned = 0, False
+            return
+        if snap.pid != self._ready_pid and snap.info and snap.state in (LOBBY, PROSPECT):
+            self._ready_pid = snap.pid
+            if self._polled:
+                self.on_event("ready", "The server is ready. Players can join.")
+        limit = self.s.memory_alert_gb * 2**30
+        if limit and snap.memory > limit and not self._memory_warned:
+            self._memory_warned = True
+            self.on_event("warn", f"The server is using {snap.memory / 2**30:.1f} GB of memory.")
+        elif snap.memory < limit * 0.9:
+            self._memory_warned = False
+
+    def _track_players(self, info: a2s.ServerInfo | None, local: bool) -> None:
+        """Icarus logs joins. Leaving is worked out from Steam's player list."""
+        if info is None:
+            if not local:
+                self._online, self._count = None, 0  # gone, or never there
+            return
+        names = {n for n in info.player_names if n}
+        if info.players and not names:  # a count without names
+            if not self._online and info.players < self._count:
+                self.on_event("leave", "")
+            self._count = info.players
+            return
+        known, self._count = self._online, len(names)
+        self._online = known if known is not None else {}
+        for name in names:
+            if name not in self._online and known is not None and not local:
+                self.on_event("join", name)
+            self._online[name] = 0
+        for name in set(self._online) - names:
+            self._online[name] += 1
+            if self._online[name] >= 2:  # one short answer is not a departure
+                del self._online[name]
+                self.on_event("leave", name)
+
+    def _log_line(self, line: str, news: bool = True) -> None:
         self.log.append(line)
         self.log_count += 1
-        if m := re.search(self.s.join_pattern, line):
+        if news and (m := re.search(self.s.join_pattern, line)):
             self.on_event("join", m[1])
 
     def _auto_backup(self) -> None:
@@ -333,6 +410,67 @@ class ServerManager:
         self._expected = True
         self._last_backup = time.time()
         self.on_event("info", "Launch sequence started.")
+
+    # ---- daily restart -------------------------------------------------
+    def _check_schedule(self, snap: Snapshot) -> None:
+        now, plan = time.time(), (self.s.daily_restart, self.s.daily_restart_time)
+        if plan != self._plan:  # turning it on must not restart for a time that has already passed
+            self._plan, self._plan_since = plan, now
+        if not snap.pid or (snap.info and snap.info.players):
+            self._empty_since = 0.0
+        elif snap.info:
+            self._empty_since = self._empty_since or now
+        slot = restart_slot(self.s, now)
+        due = bool(slot and slot >= self._plan_since and slot != self._slot_done and 0 < snap.started < slot)
+        if self.restart_waiting and not due and not slot and snap.pid:
+            self.on_event("info", "Daily restart skipped: somebody was online, or the world was not saved in time.")
+        self.restart_waiting = due and not self.busy
+        if not due or snap.state not in (LOBBY, PROSPECT) or not snap.info or not self._empty_since:
+            return
+        if now - self._empty_since < self.EMPTY_SECONDS:
+            return
+        if snap.state == PROSPECT and snap.last_save <= self._empty_since:
+            return  # stopping does not save, so wait for a save made after the last player left
+        with self._lock:
+            if self.busy or self._close_request:
+                return
+            self.busy, self.restarting, self.restart_waiting = "stopping", True, False
+        threading.Thread(target=self._daily_restart, args=(slot,), daemon=True).start()
+
+    def _daily_restart(self, slot: float) -> None:
+        s = self.s
+        try:
+            update = False
+            if s.daily_restart_update:
+                try:
+                    here, latest = steam.installed_build(s), steam.latest_build(s)
+                    update = bool(here) and here != latest
+                except (steam.SteamError, OSError) as e:
+                    self.on_event("info", f"Could not check for an update: {e}")
+            info = a2s.query(s.query_host, s.query_port)
+            if info is None or info.players:
+                self._empty_since = 0.0
+                self.on_event("info", "Daily restart put off: somebody has just joined.")
+                return
+            self._slot_done = slot
+            self.on_event("info", "Daily restart: nobody is online.")
+            self._stop_processes()
+            if s.backup_before_launch:
+                backups.create(s, "launch")
+            if update:
+                self.busy = "updating"
+                try:
+                    self.on_event("info", f"Server updated to build {self._update()}.")
+                except Exception as e:
+                    self.on_event("error", f"The update failed, so the installed version is started: {e}")
+            self.busy = "launching"
+            self._launch(restart=True)
+        except Exception as e:
+            self._slot_done = slot
+            self.on_event("error", f"The daily restart failed: {e}")
+        finally:
+            self.busy, self.restarting = "", False
+            self.refresh()
 
     # ---- close ---------------------------------------------------------
     def request_close(self, then_launch: bool = False) -> str:
@@ -445,9 +583,13 @@ class ServerManager:
             self.updating.terminate()
 
     # ---- guards --------------------------------------------------------
+    def in_use(self) -> bool:
+        # On another machine there is no process to see, only the server's answers.
+        return bool(self.busy or self.is_running() or self.s.is_network_path and self.snapshot.state != OFFLINE)
+
     def require_stopped(self, action: str) -> None:
         """Save files must not change under a running server."""
-        if self.busy or self.is_running():
+        if self.in_use():
             raise ServerError(f"Close the server first. {action} while it runs can corrupt the world.")
 
 

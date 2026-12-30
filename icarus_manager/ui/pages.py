@@ -1,4 +1,4 @@
-"""The eight pages of the app."""
+"""The pages of the app."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog
 
-from .. import backups, catalog, console, players, prospects, server, steam
+from .. import backups, catalog, console, mods, players, prospects, server, steam
 from ..serverini import KEYS, ServerIni, format_value
 from ..settings import Settings
 from . import theme as t
@@ -129,6 +129,8 @@ class Overview(Page):
         self.options.pack(fill="x")
         self.b_launch = t.Button(b, "Launch server", self.launch, "primary")
         self.b_launch.pack(fill="x", side="bottom")
+        self.plan = t.label(b, "", "small", t.MUTED, wrap="auto")
+        self.plan.pack(fill="x", side="bottom", pady=(0, S(8)))
         self.world_choice = tk.StringVar()
 
         logs = tk.Frame(self, bg=t.BG)
@@ -212,7 +214,8 @@ class Overview(Page):
 
     def add_event(self, stamp, kind, text):
         self.events.add([(stamp + "  ", "time"), (text + "\n", "error" if kind == "error" else
-                                                  "good" if kind == "join" else "hi")])
+                                                  "good" if kind in ("join", "ready") else
+                                                  "warn" if kind == "warn" else "hi")])
 
     def on_tick(self, snap):
         running, busy = bool(snap.pid), self.m.busy
@@ -254,6 +257,11 @@ class Overview(Page):
         self.b_kill.enable(running and not busy)
         self.b_launch.enable(not running and not busy, {"launching": "Launching...", "updating": "Updating..."}.get(
             busy, "Server is running" if running else "Launch server"))
+        at = server.parse_time(self.s.daily_restart_time) if self.s.daily_restart else None
+        self.plan.configure(fg=t.accent() if self.m.restart_waiting else t.MUTED, text="" if not at else
+                            "Daily restart is due. Waiting until nobody is online and the world is saved."
+                            if self.m.restart_waiting else
+                            f"Restarts daily at {at[0]:02}:{at[1]:02}, once nobody is online.")
         new = self.m.log_count - self.seen
         if new > 0:
             self.seen = self.m.log_count
@@ -994,6 +1002,98 @@ class UpdatePage(Page):
             self.app.run("steam", lambda: steam.install_steamcmd(self.s), lambda p: self.app.note(f"Installed {p}."))
 
 
+# ======================================================================== mods
+class ModsPage(Page):
+    def build(self):
+        tools = self.heading("Mods", "Pak files the server loads when it starts. Players usually need the same ones.")
+        self.buttons(tools, ("Add mods", self.add, "primary"), ("Open folder", self.open), ("Refresh", self.on_show))
+        self.table = t.Table(self, [("name", "Name", 420), ("state", "Status", 190), ("when", "Changed", 150),
+                                    ("size", "Size", 90)], self.selected, self.flip,
+                             empty="No mods installed.\nAdd a .pak file, or a .zip that holds one.")
+        self.table.pack(fill="both", expand=True)
+        row = tk.Frame(self, bg=t.BG)
+        row.pack(fill="x", pady=(S(14), 0))
+        self.b_flip, self.b_remove = self.buttons(row, ("Turn off", self.flip), ("Remove", self.remove, "danger"))
+        self.hint = t.label(row, "", "small", t.MUTED)
+        self.hint.pack(side="right")
+        self.shown = None
+        self.selected()
+
+    def on_show(self, **_):
+        self.app.run("mods", lambda: mods.list_mods(self.s), self.fill)
+
+    def status(self, mod) -> str:
+        tail, running = self.m.tail, bool(self.m.snapshot.pid)
+        loaded = running and mod.name.casefold() in tail.mods
+        if running and tail.paks_seen:
+            return ("Loaded" if loaded else "Loads after a restart") if mod.enabled else \
+                "Off after a restart" if loaded else "Off"
+        return "On" if mod.enabled else "Off"
+
+    def fill(self, found):
+        self.found, self.shown = found, self.key()
+        self.table.fill([(m.path.name, (m.name, self.status(m), server.describe_time(m.modified), size_text(m.size)), m,
+                          "live" if self.status(m) == "Loaded" else "") for m in found])
+        self.selected()
+
+    def key(self):
+        return self.m.snapshot.pid, self.m.tail.paks_seen, len(self.m.tail.mods)
+
+    def on_tick(self, snap):
+        if self.shown is not None and self.key() != self.shown:
+            self.fill(self.found)
+        self.hint.configure(text="Close the server to turn mods off or remove them."
+                            if self.m.busy or snap.state != server.OFFLINE else
+                            "A game update can break mods. Turn them off if the server stops starting.")
+
+    def selected(self):
+        m = self.table.selected
+        self.b_flip.enable(m is not None, "Turn on" if m and not m.enabled else "Turn off")
+        self.b_remove.enable(m is not None)
+
+    def open(self):
+        if self.s.exe.is_file():
+            self.s.mods.mkdir(parents=True, exist_ok=True)
+        open_folder(self.app, self.s.mods)
+
+    def job(self, work, note):
+        def run():
+            if self.m.in_use():
+                raise mods.ModError("Close the server first. It keeps its mod files open while it runs.")
+            return work()
+        self.app.run("edit", run, lambda _: (self.app.note(note), self.on_show()))
+
+    def add(self):
+        picked = filedialog.askopenfilenames(title="Add mods", filetypes=[("Mods", "*.pak *.zip"), ("All files", "*.*")])
+        if picked:
+            self.install([Path(p) for p in picked])
+
+    def install(self, paths):
+        if not self.s.exe.is_file():
+            self.app.problem(mods.ModError(f"There is no Icarus server in {self.s.root}. Check the folder in Settings."))
+            return
+        sources = self.app.attempt(lambda: [f for p in paths for f in mods.read_sources(p)])
+        if not sources:
+            return
+        note = "Mods added. They load when the server next starts."
+        again = mods.existing(self.s, sources)
+        if not again:
+            self.app.run("edit", lambda: mods.install(self.s, sources), lambda _: (self.app.note(note), self.on_show()))
+        elif t.confirm(self, "Replace these mods?", ", ".join(again) + " already installed. The old files are replaced.",
+                       "Replace", "danger"):
+            self.job(lambda: mods.install(self.s, sources), note)
+
+    def flip(self):
+        if m := self.table.selected:
+            self.job(lambda: mods.set_enabled(m, not m.enabled), f"{m.name} is {'off' if m.enabled else 'on'}.")
+
+    def remove(self):
+        m = self.table.selected
+        if t.confirm(self, "Remove this mod?", f"{m.path.name} is deleted for good. Worlds that use it may lose items. To "
+                     "keep the file, turn it off instead.", "Remove mod", "danger"):
+            self.job(lambda: mods.remove(m), f"{m.name} removed.")
+
+
 # ===================================================================== backups
 REASONS = {"manual": "Manual", "auto": "Automatic", "launch": "Before launch", "update": "Before update",
            "edit": "Before an edit", "delete": "Before a delete", "config": "Before a config change",
@@ -1082,6 +1182,12 @@ SETTINGS = [
     ("Automation", [
         ("auto_restart", "Restart after a crash", "Resumes the prospect that was open.", "bool"),
         ("auto_restart_limit", "Crash limit", "Stops trying after this many crashes in 30 minutes.", "number"),
+        ("daily_restart", "Restart every day", "Only when nobody is online and the world has been saved. This app must "
+         "be open.", "bool"),
+        ("daily_restart_time", "Restart time", "This PC's clock, 24 hours, such as 05:00.", "number"),
+        ("daily_restart_hours", "Keep trying for (hours)", "If players are online then, it waits this long for them to "
+         "leave.", "number"),
+        ("daily_restart_update", "Update during the restart", "Only if a new version is out.", "bool"),
         ("backup_before_launch", "Back up before launch", "", "bool"),
         ("update_before_launch", "Update before launch", "Start-up takes longer.", "bool"),
         ("auto_backup", "Automatic backups", "Only while a prospect is open and has been saved.", "bool"),
@@ -1095,6 +1201,11 @@ SETTINGS = [
         ("beta_password", "Beta password", "", "secret"),
         ("validate_on_update", "Check all files when updating", "Slower, but repairs damaged files.", "bool"),
         ("backup_before_update", "Back up before update", "", "bool")]),
+    ("Windows notifications", [
+        ("notify_server", "Server ready", "When players can join.", "bool"),
+        ("notify_players", "Prospectors", "When somebody joins or leaves.", "bool"),
+        ("notify_problems", "Problems", "Crashes, failed restarts and high memory use.", "bool"),
+        ("memory_alert_gb", "Memory warning (GB)", "0 turns this warning off.", "number")]),
     ("Game chat relay", [
         ("relay_process", "Game program", "Icarus on this PC.", "text"),
         ("relay_chat_key", "Chat key", "The key that opens chat in the game. None if it is already open.", "choice"),
@@ -1158,6 +1269,8 @@ class SettingsPage(Page):
             for key in changes:
                 if type(getattr(self.s, key)) is int and not str(changes[key]).strip().isdigit():
                     raise ValueError(f"{key.replace('_', ' ').capitalize()} must be a whole number.")
+            if "daily_restart_time" in changes and not server.parse_time(changes["daily_restart_time"]):
+                raise ValueError("The restart time must look like 05:00.")
             store(self.s, changes)
             self.app.save_settings()
             return True
@@ -1170,4 +1283,4 @@ class SettingsPage(Page):
 PAGES = [("overview", "Overview", Overview), ("prospects", "Prospects", ProspectsPage),
          ("prospectors", "Prospectors", ProspectorsPage), ("rcon", "RCON", RconPage),
          ("config", "Configuration", ConfigPage), ("update", "Update", UpdatePage),
-         ("backups", "Backups", BackupsPage), ("settings", "Settings", SettingsPage)]
+         ("mods", "Mods", ModsPage), ("backups", "Backups", BackupsPage), ("settings", "Settings", SettingsPage)]

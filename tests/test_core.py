@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent)]
 
 import samples  # noqa: E402
-from icarus_manager import a2s, backups, console, fileio, players, prospects, server, steam  # noqa: E402
+from icarus_manager import a2s, backups, console, mods, notify, fileio, players, prospects, server, steam  # noqa: E402
 from icarus_manager.serverini import BY_NAME, ServerIni, format_value  # noqa: E402
 from icarus_manager.settings import Settings  # noqa: E402
 
@@ -261,6 +261,105 @@ class Launch(TempCase):
         self.s.server_dir = r"\\box\Icarus"
         with self.assertRaisesRegex(server.ServerError, "network path"):
             server.ServerManager(self.s, lambda *_: None)._launch()
+
+
+class Schedule(unittest.TestCase):
+    def test_slot(self):
+        from datetime import datetime
+        at = lambda *a: datetime(2026, 12, *a).timestamp()
+        s = Settings(daily_restart=True, daily_restart_time="23:30", daily_restart_hours=4)
+        self.assertEqual(server.restart_slot(s, at(30, 23, 29)), 0)
+        self.assertEqual(server.restart_slot(s, at(30, 23, 30)), at(30, 23, 30))
+        self.assertEqual(server.restart_slot(s, at(31, 3, 29)), at(30, 23, 30), "still trying after midnight")
+        self.assertEqual(server.restart_slot(s, at(31, 3, 31)), 0)
+        s.daily_restart = False
+        self.assertEqual(server.restart_slot(s, at(30, 23, 30)), 0)
+
+    def test_time(self):
+        self.assertEqual([server.parse_time(x) for x in ("5:00", " 23:59 ")], [(5, 0), (23, 59)])
+        for bad in ("", "24:00", "5", "05:60", "five"):
+            self.assertIsNone(server.parse_time(bad), bad)
+
+    def test_players_by_name_and_by_count(self):
+        events = []
+        m = server.ServerManager(Settings(), lambda *e: events.append(e))
+        info = lambda *names, n=None: a2s.ServerInfo(players=len(names) if n is None else n, player_names=list(names))
+        m._track_players(info("A"), False)  # already there when the app starts
+        m._track_players(info("A", "B"), False)
+        m._track_players(info("B"), False)
+        m._track_players(info("A", "B"), False)  # a short answer, not a departure
+        self.assertEqual(events, [("join", "B")])
+        for _ in range(3):
+            m._track_players(info("B"), False)
+        self.assertEqual(events[1:], [("leave", "A")])
+        m, events[:] = server.ServerManager(Settings(), lambda *e: events.append(e)), []
+        for n in (2, 1, 1):
+            m._track_players(info("", n=n), True)
+        self.assertEqual(events, [("leave", "")])
+
+    def test_memory_warning_comes_once(self):
+        events = []
+        m = server.ServerManager(Settings(memory_alert_gb=2), lambda *e: events.append(e[0]))
+        for gb in (1, 3, 1.9, 3, 1, 3):
+            m._announce(server.Snapshot(pid=1, memory=int(gb * 2**30)))
+        self.assertEqual(events, ["warn", "warn"])
+
+    def test_notification_text_fits(self):
+        self.assertEqual(notify.fit("abc", 3), "abc")
+        self.assertEqual(notify.fit("abcd", 3), "ab\u2026")
+        self.assertEqual(notify.fit("a\U0001F680bc", 3), "a\u2026")
+
+
+class Mods(TempCase):
+    PAK = b"content" + mods.MAGIC + b"\0" * 200
+
+    def zip(self, **files):
+        import zipfile
+        path = self.root / "download.zip"
+        with zipfile.ZipFile(path, "w") as z:
+            for name, data in files.items():
+                z.writestr(name, data)
+        return path
+
+    def test_install_turn_off_replace_remove(self):
+        path = self.zip(**{"Big Mod/Big_P.pak": self.PAK, "Big Mod/Big_P.txt": b"v1", "readme.txt": b"no",
+                           "..\\..\\Evil_P.pak": self.PAK})
+        self.assertEqual(mods.install(self.s, mods.read_sources(path)), ["Big_P", "Evil_P"])
+        self.assertEqual(sorted(p.name for p in self.s.mods.iterdir()), ["Big_P.pak", "Big_P.txt", "Evil_P.pak"])
+        big = mods.list_mods(self.s)[0]
+        mods.set_enabled(big, False)
+        big = mods.list_mods(self.s)[0]
+        self.assertEqual((big.name, big.enabled, big.path.name), ("Big_P", False, "Big_P.pak.disabled"))
+        loose = self.root / "big_p.pak"
+        loose.write_bytes(self.PAK + b"2")
+        sources = mods.read_sources(loose)
+        self.assertEqual(mods.existing(self.s, sources), ["big_p"])
+        mods.install(self.s, sources)
+        found = mods.list_mods(self.s)
+        self.assertEqual([(m.name.lower(), m.enabled) for m in found], [("big_p", True), ("evil_p", True)])
+        mods.remove(found[0])
+        self.assertEqual([p.name for p in self.s.mods.iterdir()], ["Evil_P.pak"])
+
+    def test_bad_files_change_nothing(self):
+        path = self.zip(**{"Good_P.pak": self.PAK, "Broken_P.pak": b"<html>not found</html>"})
+        with self.assertRaisesRegex(mods.ModError, "Broken_P.pak is not a working"):
+            mods.install(self.s, mods.read_sources(path))
+        self.assertEqual(list(self.s.mods.iterdir()), [])
+        for files, text in (({"a.txt": b""}, "no .pak"), ({"v1/A.pak": b"", "v2/a.pak": b""}, "several versions")):
+            with self.assertRaisesRegex(mods.ModError, text):
+                mods.read_sources(self.zip(**files))
+        (self.root / "fake.zip").write_bytes(b"nope")
+        for name, text in (("fake.zip", "damaged"), ("x.EXMODZ", "Icarus Mod Manager"), ("x.7z", "Unpack")):
+            with self.assertRaisesRegex(mods.ModError, text):
+                mods.read_sources(self.root / name)
+
+    def test_loaded_mods_from_a_real_log_line(self):
+        tail = server.LogTail(self.s)
+        tail._read("LogPakFile: Display: Mounting pak file ../../../Icarus/Content/Paks/pakchunk0-WindowsServer.pak.")
+        self.assertEqual((tail.paks_seen, tail.mods), (True, set()))
+        tail._read("LogPakFile: Display: Mounting pak file ../../../Icarus/Content/Paks/mods/"
+                   "Tamed Animal EXP Multiplier - 2x_P.pak.")
+        self.assertEqual(tail.mods, {"tamed animal exp multiplier - 2x_p"})
 
 
 class Listing(unittest.TestCase):

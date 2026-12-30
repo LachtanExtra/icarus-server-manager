@@ -69,6 +69,10 @@ class Settings:
     backup_before_launch: bool = True
     auto_restart: bool = False
     auto_restart_limit: int = 3
+    daily_restart: bool = False
+    daily_restart_time: str = "05:00"
+    daily_restart_hours: int = 4
+    daily_restart_update: bool = True
     auto_backup: bool = True
     auto_backup_minutes: int = 60
     auto_backup_keep: int = 24
@@ -82,6 +86,12 @@ class Settings:
     lobby_pattern: str = r"LoadMap:.*DedicatedServerEntry"
     map_pattern: str = r"LoadMap:\s*(?:/[^/\s?]+)*/([^/\s?.]+)"
     join_pattern: str = r"Join succeeded:\s*(.+?)\s*$"
+
+    # Windows notifications
+    notify_server: bool = True
+    notify_players: bool = True
+    notify_problems: bool = True
+    memory_alert_gb: int = 12
 
     # Command uplink
     relay_process: str = "Icarus-Win64-Shipping.exe"
@@ -115,6 +125,10 @@ class Settings:
     @property
     def ini_file(self) -> Path:
         return self.config / "ServerSettings.ini"
+
+    @property
+    def mods(self) -> Path:
+        return self.root / "Icarus" / "Content" / "Paks" / "mods"
 
     @property
     def player_data(self) -> Path:

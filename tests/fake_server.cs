@@ -12,6 +12,7 @@ using System.Threading;
 static class FakeServer
 {
     static string root, saved, name = "90300000000000001";
+    static volatile bool away;
     static volatile string map = "DedicatedServerEntry";
     static StreamWriter log;
 
@@ -54,7 +55,7 @@ static class FakeServer
             {
                 w.Write((byte)'I'); w.Write((byte)17);
                 foreach (string s in new[] { name, "", "Icarus", "Icarus" }) { w.Write(Encoding.UTF8.GetBytes(s)); w.Write((byte)0); }
-                w.Write((short)0); w.Write((byte)(open ? 1 : 0)); w.Write((byte)8); w.Write((byte)0);
+                w.Write((short)0); w.Write((byte)(open && !away ? 1 : 0)); w.Write((byte)8); w.Write((byte)0);
                 w.Write((byte)'d'); w.Write((byte)'w'); w.Write((byte)1); w.Write((byte)0);
                 w.Write(Encoding.UTF8.GetBytes("1.0")); w.Write((byte)0);
                 w.Write((byte)0xB1); w.Write((short)17777); w.Write(1L);
@@ -63,8 +64,8 @@ static class FakeServer
             }
             else
             {
-                w.Write((byte)'D'); w.Write((byte)(open ? 1 : 0));
-                if (open) { w.Write((byte)0); w.Write(Encoding.UTF8.GetBytes("RANGER")); w.Write((byte)0); w.Write(3); w.Write(61.5f); }
+                w.Write((byte)'D'); w.Write((byte)(open && !away ? 1 : 0));
+                if (open && !away) { w.Write((byte)0); w.Write(Encoding.UTF8.GetBytes("RANGER")); w.Write((byte)0); w.Write(3); w.Write(61.5f); }
             }
             byte[] r = m.ToArray();
             udp.Send(r, r.Length, from);
@@ -81,6 +82,11 @@ static class FakeServer
         File.WriteAllText(Path.Combine(root, "commandline.txt"), cmd);
         log = new StreamWriter(new FileStream(Path.Combine(saved, @"Logs\Icarus.log"), FileMode.Create, FileAccess.Write, FileShare.ReadWrite));
         Log("LogInit: Command Line: " + cmd);
+        string mods = Path.Combine(root, @"Icarus\Content\Paks\mods");
+        Log("LogPakFile: Display: Mounting pak file ../../../Icarus/Content/Paks/pakchunk0-WindowsServer.pak.");
+        if (Directory.Exists(mods))
+            foreach (string p in Directory.GetFiles(mods))
+                if (p.EndsWith(".pak")) Log("LogPakFile: Display: Mounting pak file ../../../Icarus/Content/Paks/mods/" + Path.GetFileName(p) + ".");
         int n = cmd.IndexOf("-SteamServerName=\"");
         if (n >= 0) name = cmd.Substring(n + 18).Split('"')[0];
         int at = cmd.IndexOf("-QueryPort=");
@@ -96,6 +102,7 @@ static class FakeServer
             string what;
             try { what = File.ReadAllText(control).Trim(); File.Delete(control); } catch (IOException) { continue; }
             if (what == "crash") return;
+            if (what == "leave") away = true;
             if (what == "open") Open();
             if (what == "lobby")
             {

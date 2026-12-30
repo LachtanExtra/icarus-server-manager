@@ -7,11 +7,12 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent)]
 
 import samples  # noqa: E402
-from icarus_manager import a2s, server, winproc  # noqa: E402
+from icarus_manager import a2s, server, steam, winproc  # noqa: E402
 from icarus_manager.serverini import ServerIni  # noqa: E402
 from icarus_manager.settings import Settings  # noqa: E402
 
@@ -154,6 +155,66 @@ class Live(unittest.TestCase):
         self.tell("open")
         self.wait(lambda: other.poll().state == server.PROSPECT)
         self.assertEqual(other.snapshot.prospect, "World")
+        with self.assertRaisesRegex(server.ServerError, "Close the server first"):
+            other.require_stopped("Editing")  # no process to see from there, but it is up
+
+    def daily(self):
+        """Pretend the restart time has just passed, without waiting for the clock."""
+        self.m.EMPTY_SECONDS = 1
+        slot = time.time()
+        self.m._plan_since = 0
+        self.m._plan = (True, self.s.daily_restart_time)
+        self.s.daily_restart = True
+        patch = mock.patch.object(server, "restart_slot", lambda s, now: slot)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_daily_restart_waits_for_players_and_the_save(self):
+        self.s.daily_restart_update = False
+        self.m.launch()
+        self.state(server.PROSPECT)
+        self.wait(lambda: self.m.snapshot.names == ["RANGER"])
+        first = self.m.snapshot.pid
+        self.daily()
+        self.wait(lambda: self.m.restart_waiting)
+        time.sleep(2.5)
+        self.assertEqual(self.m.snapshot.pid, first, "somebody is online")
+        self.tell("leave")
+        self.wait(lambda: ("leave", "RANGER") in self.events)
+        time.sleep(2.5)
+        self.assertEqual(self.m.snapshot.pid, first, "the world is not saved yet")
+        self.tell("lobby")
+        self.wait(lambda: self.m.snapshot.state == server.PROSPECT and self.m.snapshot.pid not in (0, first), 25)
+        second = self.m.snapshot.pid
+        self.assertEqual(sum(k == "ready" for k, _ in self.events), 2 if self.m._ready_pid == second else 1)
+        time.sleep(3)
+        self.assertEqual(self.m.snapshot.pid, second, "once a day is enough")
+        self.assertFalse(self.m.restart_waiting)
+        self.assertFalse([e for e in self.events if e[0] == "error"], self.events)
+
+    def test_daily_restart_survives_a_failed_update(self):
+        self.s.boot_mode = "lobby"
+        self.m.launch()
+        self.state(server.LOBBY)
+        first = self.m.snapshot.pid
+        with mock.patch.object(steam, "installed_build", return_value="1"), \
+                mock.patch.object(steam, "latest_build", return_value="2"), \
+                mock.patch.object(steam, "update", side_effect=steam.SteamError("disk full")) as update:
+            self.daily()
+            self.wait(lambda: self.m.snapshot.pid not in (0, first) and not self.m.busy, 25)
+        update.assert_called_once()
+        self.assertTrue([t for k, t in self.events if k == "error" and "disk full" in t])
+
+    def test_old_joins_are_not_announced_again(self):
+        self.m.launch()
+        self.wait(lambda: ("join", "RANGER") in self.events and self.m.snapshot.pid)
+        late = []
+        other = server.ServerManager(self.s, lambda *e: late.append(e))
+        with mock.patch.object(server.time, "time", lambda now=time.time: now() + 300):
+            other.poll()
+            other.poll()
+        self.assertEqual(late, [])
+        self.assertEqual((other.tail.paks_seen, other.snapshot.names), (True, ["RANGER"]))
 
     def test_query_without_server(self):
         self.assertIsNone(a2s.query("127.0.0.1", free_port(), 0.3))
