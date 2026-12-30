@@ -82,3 +82,7 @@ version, such as `v1.2.0`. GitHub tests the app, builds the exe and publishes it
     python -m unittest discover tests
 
 `test_live.py` compiles a small stand-in server and runs the real launch, shutdown and crash-restart code against it.
+
+## License
+
+[MIT](LICENSE)
