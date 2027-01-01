@@ -77,10 +77,14 @@ class Overview(Page):
     def build(self):
         self.columnconfigure(0, weight=3, uniform="c")
         self.columnconfigure(1, weight=2, uniform="c")
-        self.rowconfigure(1, weight=1)
+        self.rowconfigure(2, weight=1)
+
+        self.news = t.Notice(self)
+        self.b_news = t.Button(self.news, "Update and restart", self.update_now, "primary")  # the longest text sets the width
+        self.b_news.pack(side="right", padx=S(8), pady=S(6), before=self.news.label)
 
         status = t.Panel(self, "Server")
-        status.grid(row=0, column=0, sticky="nsew", padx=(0, S(14)), pady=(0, S(14)))
+        status.grid(row=1, column=0, sticky="nsew", padx=(0, S(14)), pady=(0, S(14)))
         b = status.body
         self.world = t.label(b, "", "title")
         self.world.pack(fill="x")
@@ -115,7 +119,7 @@ class Overview(Page):
         self.b_listing.pack(side="right")
 
         launch = t.Panel(self, "Launch")
-        launch.grid(row=0, column=1, sticky="nsew", pady=(0, S(14)))
+        launch.grid(row=1, column=1, sticky="nsew", pady=(0, S(14)))
         b = launch.body
         self.boot = tk.StringVar()
         t.label(b, "Server name, as shown in the game", "small", t.MUTED).pack(anchor="w")
@@ -129,12 +133,17 @@ class Overview(Page):
         self.options.pack(fill="x")
         self.b_launch = t.Button(b, "Launch server", self.launch, "primary")
         self.b_launch.pack(fill="x", side="bottom")
+        row = tk.Frame(b, bg=t.PANEL)
+        row.pack(fill="x", side="bottom", pady=(0, S(10)))
+        self.auto_update = tk.BooleanVar(value=self.s.update_before_launch)
+        t.Toggle(row, self.auto_update, self.auto_update_changed).pack(side="left", padx=(0, S(10)))
+        t.label(row, "Check for updates before launch.", "small", t.MUTED).pack(side="left")
         self.plan = t.label(b, "", "small", t.MUTED, wrap="auto")
         self.plan.pack(fill="x", side="bottom", pady=(0, S(8)))
         self.world_choice = tk.StringVar()
 
         logs = tk.Frame(self, bg=t.BG)
-        logs.grid(row=1, column=0, columnspan=2, sticky="nsew")
+        logs.grid(row=2, column=0, columnspan=2, sticky="nsew")
         logs.columnconfigure(0, weight=3, uniform="l")
         logs.columnconfigure(1, weight=2, uniform="l")
         logs.rowconfigure(0, weight=1)
@@ -150,7 +159,23 @@ class Overview(Page):
     def on_show(self, **_):
         self.server_name.set(self.s.server_name)
         self.boot.set(dict(BOOT)[self.s.boot_mode])
+        self.auto_update.set(self.s.update_before_launch)
         self.show_options()
+
+    def auto_update_changed(self):
+        self.s.update_before_launch = self.auto_update.get()
+        self.s.save()
+
+    def update_now(self):
+        page = self.app.pages["update"]
+        if not Path(self.s.steamcmd_path).is_file():
+            self.app.show("update")  # it says what is missing and installs it
+        elif self.m.snapshot.pid:
+            if self.app.attempt(self.m.request_close, True, True) == "stopping":
+                self.app.note("The server is in the lobby, so it can update straight away.")
+        else:
+            self.app.show("update")
+            page.update_server()
 
     def boot_changed(self):
         self.s.boot_mode = next(k for k, v in BOOT if v == self.boot.get())
@@ -252,6 +277,16 @@ class Overview(Page):
         elif self.wait.winfo_manager():
             self.wait.pack_forget()
         can = running and not busy and not closing
+        build = self.app.pages["update"].available() if "update" in self.app.pages else ""
+        if build and busy != "updating":
+            self.news.set(f"A new server version is out (build {build}). Players with the new version may not be able to "
+                          "join until you update." + (" Update it on the server machine." if self.s.is_network_path
+                                                      else ""))
+            self.b_news.enable(not busy and not closing and not self.s.is_network_path,
+                               "Update and restart" if running else "Update now")
+            self.news.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, S(14)))
+        else:
+            self.news.grid_remove()
         self.b_close.enable(can)
         self.b_restart.enable(can)
         self.b_kill.enable(running and not busy)
@@ -943,13 +978,34 @@ class UpdatePage(Page):
         self.log = t.Console(log.body)
         self.log.pack(fill="both", expand=True)
         self.latest, self.latest_error = "", ""
+        self.base = ""  # the installed build that `latest` was compared with
         self.asked = (None, 0.0)  # what was asked for, and when
+        self.announced = ""
+
+    def what(self):
+        return self.s.app_id, self.s.beta_branch
+
+    def available(self) -> str:
+        """The newer build, if there is one."""
+        here = self.m.snapshot.build
+        known = self.asked[0] == self.what() and here and here == self.base
+        return self.latest if known and self.latest != here else ""
+
+    def due(self, every, retry) -> bool:
+        if self.asked[0] != self.what():
+            self.latest = ""
+            return True
+        age, moved = time.time() - self.asked[1], self.latest and self.m.snapshot.build != self.base
+        return age > (every if self.latest and not moved else retry)
 
     def on_show(self, **_):
-        what = (self.s.app_id, self.s.beta_branch)
-        if self.asked[0] != what:
-            self.latest = ""
-        if self.asked[0] != what or time.time() - self.asked[1] > (600 if self.latest else 30):
+        if self.due(600, 30):
+            self.check(loud=False)
+
+    def keep_checking(self, snap):
+        """Called every second, on any page."""
+        if self.s.check_updates and snap.build and not self.m.busy and "server" not in self.app.jobs and \
+                self.due(3600, 300):
             self.check(loud=False)
 
     def on_tick(self, snap):
@@ -967,7 +1023,7 @@ class UpdatePage(Page):
         elif updating:
             text = "Updating. Prospects and settings are not touched."
         elif self.latest and snap.build:
-            text = "The server is up to date." if self.latest == snap.build else \
+            text = "The server is up to date." if not self.available() else \
                 "An update is available." + (" Close the server to install it." if snap.pid else "")
         elif self.latest_error:
             text = self.latest_error
@@ -982,11 +1038,20 @@ class UpdatePage(Page):
 
     def update_server(self):
         self.log.clear()
-        self.app.run("server", self.m.update, lambda b: (self.app.note(f"Update finished. Build {b}."),
-                                                         self.m.refresh(), self.check(loud=False)))
+        self.app.run("server", self.m.update)
+
+    def updated(self, build):
+        """After any update, also one during a launch or a restart."""
+        if build.isdigit():  # Steam has just installed its latest build, so there is nothing to ask
+            self.latest, self.latest_error, self.base = build, "", build
+            self.asked = (self.what(), time.time())
+        else:
+            self.asked = (None, 0.0)
 
     def check(self, loud=True):
         """Runs by itself when the page opens. Then a failure shows on the page, not in a dialog."""
+        base = self.m.snapshot.build
+
         def ask():
             try:
                 return steam.latest_build(self.s), ""
@@ -996,9 +1061,15 @@ class UpdatePage(Page):
                 return "", str(e)
 
         def answer(result):
-            self.latest, self.latest_error = result
+            if started < self.asked[1]:
+                return  # an update has finished since, and knows better
+            (self.latest, self.latest_error), self.base = result, base
+            if (new := self.available()) and new != self.announced:
+                self.announced = new
+                self.m.on_event("update", new)
         if "steam" not in self.app.jobs:
-            self.asked = ((self.s.app_id, self.s.beta_branch), time.time())
+            started = time.time()
+            self.asked = (self.what(), started)
             self.app.run("steam", ask, answer)
 
     def cancel(self):
@@ -1199,7 +1270,8 @@ SETTINGS = [
          "leave.", "number"),
         ("daily_restart_update", "Update during the restart", "Only if a new version is out.", "bool"),
         ("backup_before_launch", "Back up before launch", "", "bool"),
-        ("update_before_launch", "Update before launch", "Start-up takes longer.", "bool"),
+        ("check_updates", "Look for new server versions", "Every hour. Overview tells you when one is out.", "bool"),
+        ("update_before_launch", "Update at launch", "Also on a safe restart. Only if a new version is out.", "bool"),
         ("auto_backup", "Automatic backups", "Only while a prospect is open and has been saved.", "bool"),
         ("auto_backup_minutes", "Minutes between backups", "At least 5.", "number"),
         ("auto_backup_keep", "Automatic backups to keep", "Other backups are never removed.", "number"),
@@ -1215,6 +1287,7 @@ SETTINGS = [
         ("notify_server", "Server ready", "When players can join.", "bool"),
         ("notify_players", "Prospectors", "When somebody joins or leaves.", "bool"),
         ("notify_problems", "Problems", "Crashes, failed restarts and high memory use.", "bool"),
+        ("notify_updates", "New version", "When a server update is out.", "bool"),
         ("memory_alert_gb", "Memory warning (GB)", "0 turns this warning off.", "number")]),
     ("Game chat relay", [
         ("relay_process", "Game program", "Icarus on this PC.", "text"),

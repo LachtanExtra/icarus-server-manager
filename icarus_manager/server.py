@@ -386,11 +386,32 @@ class ServerManager:
             if self.s.backup_before_launch:
                 backups.create(self.s, "launch")
             if self.s.update_before_launch:
-                self._update()
+                self._update_if_newer(must=True)
             self._launch()
         finally:
             self.busy = ""
             self.refresh()
+
+    def _update_if_newer(self, must: bool) -> None:
+        """Part of a launch. Without `must`, a failed update still lets the installed version start."""
+        here = steam.installed_build(self.s)
+        if here:
+            self.on_event("info", "Checking for a new server version.")
+            try:
+                if steam.latest_build(self.s) == here:
+                    return
+            except (steam.SteamError, OSError) as e:
+                self.on_event("info", f"Could not check for an update: {e}")
+                return
+        self.busy = "updating"
+        try:
+            self._update()
+        except Exception as e:
+            if must or not here:
+                raise
+            self.on_event("error", f"The update failed, so the installed version is started: {e}")
+        finally:
+            self.busy = "launching"
 
     def _launch(self, restart: bool = False) -> None:
         s = self.s
@@ -460,7 +481,7 @@ class ServerManager:
             if update:
                 self.busy = "updating"
                 try:
-                    self.on_event("info", f"Server updated to build {self._update()}.")
+                    self._update()
                 except Exception as e:
                     self.on_event("error", f"The update failed, so the installed version is started: {e}")
             self.busy = "launching"
@@ -473,7 +494,7 @@ class ServerManager:
             self.refresh()
 
     # ---- close ---------------------------------------------------------
-    def request_close(self, then_launch: bool = False) -> str:
+    def request_close(self, then_launch: bool = False, update: bool = False) -> str:
         """Stop once the prospect is saved. Returns "stopping" or "waiting"."""
         with self._lock:
             if self.busy:
@@ -481,7 +502,8 @@ class ServerManager:
             if not self.is_running():
                 raise ServerError("The server is not running on this machine.")
             state = self.snapshot.state
-            self._close_request = {"since": time.time(), "relaunch": then_launch, "lobby_at": 0.0,
+            self._close_request = {"since": time.time(), "relaunch": then_launch, "update": update,
+                                   "lobby_at": 0.0,
                                    "until": time.time() + max(1, self.s.close_wait_minutes) * 60}
         self.refresh()
         return "stopping" if state == LOBBY else "waiting"
@@ -501,7 +523,8 @@ class ServerManager:
             if time.time() - opened_lobby >= 5:
                 self._close_request = None
                 self.busy = "stopping"
-                threading.Thread(target=self._finish_close, args=(req["relaunch"],), daemon=True).start()
+                threading.Thread(target=self._finish_close, args=(req["relaunch"], req["update"]),
+                                 daemon=True).start()
                 snap.state = STOPPING
                 return
         else:
@@ -512,12 +535,14 @@ class ServerManager:
             return
         snap.state, snap.closing_until = CLOSING, req["until"]
 
-    def _finish_close(self, relaunch: bool) -> None:
+    def _finish_close(self, relaunch: bool, update: bool) -> None:
         try:
             self._stop_processes()
             self.on_event("info", "Server closed. The prospect was saved first.")
             if relaunch:
                 self.busy = "launching"
+                if update or self.s.update_before_launch:
+                    self._update_if_newer(must=False)
                 self._launch()
         except Exception as e:
             self.on_event("error", str(e))
@@ -571,9 +596,11 @@ class ServerManager:
         if self.s.backup_before_update:
             backups.create(self.s, "update")
         try:
-            return steam.update(self.s, lambda line: self.on_event("steam", line), self._track_update)
+            build = steam.update(self.s, lambda line: self.on_event("steam", line), self._track_update)
         finally:
             self.updating = None
+        self.on_event("updated", build)
+        return build
 
     def _track_update(self, proc: subprocess.Popen) -> None:
         self.updating = proc

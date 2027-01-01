@@ -32,8 +32,8 @@ The app keeps its settings in `icarus_manager_settings.json` next to the exe.
 
 ## What it asks the internet
 
-- **Latest build:** api.steamcmd.net, a public mirror of Steam's app data, when the Update page opens. Only the app id is
-  sent. If it does not answer, SteamCMD is asked instead.
+- **Latest build:** api.steamcmd.net, a public mirror of Steam's app data, every hour and when the Update page opens. Only
+  the app id is sent. The mirror can be days behind, so SteamCMD confirms its answer unless it already shows a newer build.
 - **Check listing:** ipify.org for your public address, then Steam for the servers listed there. Only after you confirm.
 - **Steam names:** the public Steam profile of each SteamID on the Prospectors page, because Icarus records only
   character names. Turn off **Look up Steam names** under **Settings** to stop this.
@@ -53,6 +53,12 @@ Icarus saves a world every 10 minutes and when the prospect closes. Stopping the
 - **Safe shutdown** waits until the prospect has closed, then stops the server. To close it straight away, an admin types
   `/ReturnToLobby` in the game chat. Otherwise it closes by itself a while after the last player leaves.
 - **Stop now** ends the server at once. Anything since the last save is lost.
+
+## New server versions
+
+The app looks for a new server version every hour and shows it on **Overview**, with a button that installs it. If the
+server is running, the button waits for a safe shutdown, updates and starts it again. Turn on **Check for updates
+before launch** to have every launch and safe restart install a new version first. Both can be changed under **Settings**.
 
 ## Daily restart
 

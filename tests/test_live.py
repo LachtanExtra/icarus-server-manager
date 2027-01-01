@@ -192,6 +192,37 @@ class Live(unittest.TestCase):
         self.assertFalse(self.m.restart_waiting)
         self.assertFalse([e for e in self.events if e[0] == "error"], self.events)
 
+    def builds(self, here, latest, **update):
+        for name, kw in (("installed_build", {"return_value": here}), ("latest_build", latest), ("update", update)):
+            patch = mock.patch.object(steam, name, **kw)
+            self.updater = patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_update_at_launch_only_when_newer(self):
+        self.s.boot_mode, self.s.update_before_launch = "lobby", True
+        self.builds("1", {"side_effect": ["1", steam.SteamError("offline"), "2", "2"]}, side_effect=["2", steam.SteamError("full")])
+        for updates in (0, 0, 1):  # nothing new, no answer, a new version
+            self.m.launch()
+            self.state(server.LOBBY)
+            self.assertEqual(self.updater.call_count, updates)
+            self.m.stop_now()
+        self.assertIn(("updated", "2"), self.events)
+        with self.assertRaisesRegex(steam.SteamError, "full"):
+            self.m.launch()
+        self.assertFalse(self.m.is_running() or self.m.busy)
+
+    def test_update_and_restart(self):
+        self.s.boot_mode = "lobby"
+        self.builds("1", {"return_value": "2"}, side_effect=["2", steam.SteamError("full")])
+        self.m.launch()
+        self.state(server.LOBBY)
+        for n, kind in ((1, "updated"), (2, "error")):
+            before = self.m.snapshot.pid
+            self.m.request_close(True, update=True)
+            self.wait(lambda: self.m.snapshot.pid not in (0, before) and not self.m.busy, 25)
+            self.assertEqual(self.updater.call_count, n)
+            self.assertIn(kind, [k for k, _ in self.events], "a failed update must not leave the server down")
+
     def test_daily_restart_survives_a_failed_update(self):
         self.s.boot_mode = "lobby"
         self.m.launch()

@@ -1,6 +1,14 @@
 A Windows app that runs an Icarus dedicated server: launch, safe shutdown, updates, prospects, prospectors, admin
 commands, settings and backups.
 
+**New in 1.3.0**
+
+- Overview tells you when a new server version is out, and installs it with one button. There is a Windows notification too.
+- Check for updates before launch: a switch on Overview that installs a new version if there is one. It now checks first, so launches stay quick when nothing is new.
+  It also works for a safe restart.
+- Fixed: the Update page could offer an older build as an update, or miss a new one. The daily restart had the same
+  problem. SteamCMD now confirms the latest build.
+
 **New in 1.2.1**
 
 - Fixed: the Prospectors page showed the character name as the Steam name. It now asks Steam for the real one.

@@ -6,6 +6,7 @@ import io
 import json
 import re
 import subprocess
+import threading
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -74,7 +75,15 @@ def update_command(s: Settings) -> list[str]:
     return cmd + ["+quit"]
 
 
+_one_at_a_time = threading.Lock()  # two SteamCMDs in one folder get in each other's way
+
+
 def _run(cmd: list[str], on_line: Callable[[str], None], on_start=None) -> tuple[int, str]:
+    with _one_at_a_time:
+        return _run_now(cmd, on_line, on_start)
+
+
+def _run_now(cmd: list[str], on_line: Callable[[str], None], on_start) -> tuple[int, str]:
     if not Path(cmd[0]).is_file():
         raise SteamError(f"SteamCMD was not found at {cmd[0]}.")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -123,6 +132,12 @@ def installed_build(s: Settings) -> str:
     return m[1] if m else ""
 
 
+def installed_branch(s: Settings) -> str:
+    path = manifest(s)
+    found = re.findall(r'(?i)"betakey"\s+"([^"]*)"', path.read_text("utf-8", "replace")) if path else []
+    return found[-1] if found and found[-1] else "public"
+
+
 def parse_latest(text: str, app_id: int, branch: str = "public") -> str:
     """Find depots > branches > <branch> > buildid in app_info_print output."""
     start = re.search(rf'(?m)^\s*"{app_id}"\s*$', text)
@@ -158,22 +173,50 @@ def parse_web(reply: dict, app_id: int, branch: str = "public") -> str:
         return ""
 
 
-def latest_build(s: Settings) -> str:
-    """Ask the web first, which takes a second, then SteamCMD."""
-    branch, build = s.beta_branch.strip() or "public", ""
-    try:
-        with urllib.request.urlopen(BUILD_URL.format(s.app_id), timeout=10) as r:
-            build = parse_web(json.loads(r.read()), s.app_id, branch)
-    except (OSError, ValueError):
-        pass
-    if build:
-        return build
-    if not Path(s.steamcmd_path).is_file():
-        raise SteamError("The build service did not answer, and SteamCMD is not installed to ask instead.")
+def ask_steamcmd(s: Settings, branch: str) -> str:
+    """Steam's own answer. It takes longer than the web's, but is current."""
     cmd = [s.steamcmd_path, "+login", "anonymous", "+app_info_update", "1", "+app_info_print", str(s.app_id), "+quit"]
     # SteamCMD can quit before the answer arrives. It is cached by the next run.
     for _ in range(3):
-        build = parse_latest(_run(cmd, lambda _: None)[1], s.app_id, branch)
+        timers = []
+
+        def limit(proc):
+            timers.append(threading.Timer(60, proc.kill))
+            timers[0].start()
+        try:
+            build = parse_latest(_run(cmd, lambda _: None, limit)[1], s.app_id, branch)
+        finally:
+            for timer in timers:
+                timer.cancel()
         if build:
             return build
+    return ""
+
+
+def latest_build(s: Settings) -> str:
+    """The newest build anyone knows of.
+
+    The web answers in a second but can be days behind, so only a build that is
+    newer than the installed one is taken from it without asking Steam too.
+    """
+    branch, web, steam = s.beta_branch.strip() or "public", "", ""
+    try:
+        with urllib.request.urlopen(BUILD_URL.format(s.app_id), timeout=10) as r:
+            web = parse_web(json.loads(r.read()), s.app_id, branch)
+    except (OSError, ValueError):
+        pass
+    # Build numbers only grow, but those of another branch say nothing about this one.
+    here = installed_build(s) if installed_branch(s) == branch else ""
+    if web and here and int(web) > int(here):
+        return web
+    have = Path(s.steamcmd_path).is_file()
+    if have:
+        try:
+            steam = ask_steamcmd(s, branch)
+        except OSError:
+            pass
+    if steam or web:
+        return max(filter(None, (web, steam, here)), key=int)
+    if not have:
+        raise SteamError("The build service did not answer, and SteamCMD is not installed to ask instead.")
     raise SteamError(f'Steam did not return a build number for the "{branch}" branch. Try again in a minute.')

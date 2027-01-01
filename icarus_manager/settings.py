@@ -65,6 +65,7 @@ class Settings:
     boot_prospect: str = ""
 
     # Automation
+    check_updates: bool = True
     update_before_launch: bool = False
     backup_before_launch: bool = True
     auto_restart: bool = False
@@ -92,6 +93,7 @@ class Settings:
     notify_server: bool = True
     notify_players: bool = True
     notify_problems: bool = True
+    notify_updates: bool = True
     memory_alert_gb: int = 12
 
     # Command uplink

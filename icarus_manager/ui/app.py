@@ -22,7 +22,8 @@ STATE_TEXT = {server.OFFLINE: ("Offline", t.FAINT), server.STARTING: ("Starting"
               server.LOBBY: ("In lobby", t.CYAN), server.PROSPECT: ("Prospect open", t.GREEN),
               server.CLOSING: ("Waiting to close", t.RED), server.STOPPING: ("Stopping", t.RED)}
 
-EVENT_TEXT = {"join": "{} joined.", "leave": "{} left."}
+EVENT_TEXT = {"join": "{} joined.", "leave": "{} left.", "update": "Server build {} is out.",
+              "updated": "Server updated to build {}."}
 
 
 def duration(seconds: float) -> str:
@@ -174,7 +175,7 @@ class App(tk.Tk):
     # ---- notifications -------------------------------------------------
     def update_tray(self) -> None:
         """The tray icon is there only while notifications are on; Windows needs it to show them."""
-        wanted = self.s.notify_server or self.s.notify_players or self.s.notify_problems
+        wanted = any((self.s.notify_server, self.s.notify_players, self.s.notify_problems, self.s.notify_updates))
         if wanted and not self.tray:
             self.tray = notify.Tray(APP_NAME, self.icon_file, lambda: self.messages.put(("raise",)))
         elif not wanted and self.tray:
@@ -186,6 +187,7 @@ class App(tk.Tk):
                             "join": (self.s.notify_players, "Prospector joined", notify.INFO),
                             "leave": (self.s.notify_players, "Prospector left", notify.INFO),
                             "warn": (self.s.notify_problems, "High memory use", notify.WARNING),
+                            "update": (self.s.notify_updates, "New server version", notify.INFO),
                             "error": (self.s.notify_problems, "Server problem", notify.ERROR),
                             }.get(kind, (False, "", 0))
         if on and self.tray:
@@ -251,6 +253,8 @@ class App(tk.Tk):
         if kind == "steam":
             self.pages["update"].steam_line(text)
             return
+        if kind == "updated":
+            self.pages["update"].updated(text)
         text = EVENT_TEXT.get(kind, "{}").format(text or "A player")
         stamp = datetime.now().strftime("%H:%M:%S")
         self.event_log.append((stamp, kind, text))
@@ -291,6 +295,7 @@ class App(tk.Tk):
             else:
                 detail = "No server process found" if not self.s.is_network_path else "Watching by query only"
             self.header.set(text, detail, color)
+            self.pages["update"].keep_checking(snap)
             self.pages[self.current].on_tick(snap)
         finally:
             self.after(1000, self._tick)

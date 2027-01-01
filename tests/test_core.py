@@ -453,6 +453,27 @@ class Steam(TempCase):
             self.fake_steamcmd('cd /d "%~dp0"\r\nif exist asked (type info.txt) else (echo x>asked)\r\n')
             self.assertEqual(steam.latest_build(self.s), "88")
 
+    def test_web_that_is_days_behind(self):
+        import io
+        m = self.s.root / "steamapps" / "appmanifest_2089300.acf"
+        m.parent.mkdir(parents=True)
+
+        def latest(here, web, steamcmd, beta=""):
+            m.write_text(f'"AppState" {{ "buildid" "{here}" "UserConfig" {{ "BetaKey" "{beta}" }} }}')
+            reply = {"data": {"2089300": {"depots": {"branches": {"public": {"buildid": web}}}}}}
+            with mock.patch.object(steam.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(reply).encode())), \
+                    mock.patch.object(steam, "ask_steamcmd", return_value=steamcmd) as ask:
+                return steam.latest_build(self.s), ask.called
+        self.s.steamcmd_path = str(self.root / "missing.exe")
+        self.assertEqual(latest("27496413", "27490109", ""), ("27496413", False), "older is not an update")
+        self.fake_steamcmd("")
+        self.assertEqual(latest("27496413", "27490109", "27496413"), ("27496413", True))
+        self.assertEqual(latest("27490109", "27490109", "27496413"), ("27496413", True), "an update the web missed")
+        self.assertEqual(latest("27490109", "27496413", ""), ("27496413", False), "no need to ask twice")
+        self.assertEqual(latest("27496413", "27490109", ""), ("27496413", True), "SteamCMD without an answer")
+        self.assertEqual(latest("27496413", "27490109", "27490109", "experimental"), ("27490109", True),
+                         "another branch is no measure for this one")
+
     def fake_steamcmd(self, body):
         # .bat files run through CreateProcess, which is enough to stand in here.
         path = self.root / "steamcmd.bat"
